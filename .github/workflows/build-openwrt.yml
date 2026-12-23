@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       openwrt_ref:
-        description: "OpenWrt branch or tag to build (default: v25.12.6)"
+        description: "OpenWrt branch or tag to build (default: v25.12.7)"
         required: true
-        default: "v25.12.6"
+        default: "v25.12.7"
         type: string
   push:
     paths:
@@ -30,7 +30,7 @@ jobs:
 
     env:
       OPENWRT_REPO: https://github.com/openwrt/openwrt.git
-      OPENWRT_REF: ${{ inputs.openwrt_ref || 'v25.12.6' }}
+      OPENWRT_REF: ${{ inputs.openwrt_ref || 'v25.12.7' }}
       DEVICE_CONFIG: configs/dlink_dir-2150-a1.config
       PATCH_FILE: patches/999-mt7615-experimental-txbf-25.12.patch
 
