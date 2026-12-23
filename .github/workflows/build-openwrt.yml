@@ -96,14 +96,17 @@ jobs:
           (cd patches && sha256sum -c SHA256SUMS)
 
           cp "$PATCH_FILE" openwrt/package/kernel/mt76/patches/
-          cp "$DEVICE_CONFIG" openwrt/.config
           install -D -m 0644 files/etc/modules.d/mt7615-common \
             openwrt/files/etc/modules.d/mt7615-common
           chmod -R u+rwX,go+rX,go-w openwrt
 
           cd openwrt
+          # Install feeds before creating .config. Otherwise "feeds update -a"
+          # runs refresh_config()/defconfig without feed packages installed and
+          # silently drops feed selections such as CONFIG_PACKAGE_luci=y.
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+          cp "$GITHUB_WORKSPACE/$DEVICE_CONFIG" .config
           make defconfig
 
           validate_config() {
@@ -210,13 +213,8 @@ jobs:
           path: |
             build.log
             generated.config
-            openwrt/.config
             openwrt/logs/
-            openwrt/tmp/.config-package.in
-            openwrt/tmp/.config-target.in
-            openwrt/tmp/.packageinfo
-            openwrt/tmp/.packageauxvars
-            openwrt/tmp/.packagedeps
+            openwrt/.config
           include-hidden-files: true
           retention-days: 7
           if-no-files-found: ignore
