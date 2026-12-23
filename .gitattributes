@@ -1,2 +1,11 @@
-# Auto detect text files and perform LF normalization
-* text=auto
+# Always store and check out text files with LF line endings.
+* text=auto eol=lf
+
+# Explicit LF rules for source/config/patch files.
+*.patch text eol=lf
+*.config text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.sh text eol=lf
+modules.d/* text eol=lf

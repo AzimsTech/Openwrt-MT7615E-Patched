@@ -24,14 +24,14 @@ concurrency:
 
 jobs:
   build:
-    name: ramips/mt7621 - Xiaomi Redmi Router AC2100
+    name: ramips/mt7621 - D-Link DIR-2150 A1
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
     env:
       OPENWRT_REPO: https://github.com/openwrt/openwrt.git
       OPENWRT_REF: ${{ inputs.openwrt_ref || 'openwrt-25.12' }}
-      DEVICE_CONFIG: configs/xiaomi_redmi-router-ac2100.config
+      DEVICE_CONFIG: configs/dlink_dir-2150-a1.config
       PATCH_FILE: patches/999-mt7615-experimental-txbf-25.12.patch
 
     steps:
@@ -106,10 +106,23 @@ jobs:
           ./scripts/feeds install -a
           make defconfig
 
-          grep -q '^CONFIG_TARGET_ramips_mt7621_DEVICE_xiaomi_redmi-router-ac2100=y$' .config
-          grep -q '^CONFIG_PACKAGE_kmod-mt7615-firmware=y$' .config
-          grep -q '^CONFIG_PACKAGE_kmod-mt7615e=y$' .config
-          grep -q '^CONFIG_PACKAGE_luci=y$' .config
+          validate_config() {
+            local symbol="$1"
+            if ! grep -q "^${symbol}=y$" .config; then
+              echo "ERROR: expected ${symbol}=y in generated .config" >&2
+              echo "--- relevant .config entries ---" >&2
+              grep -E '^(# )?CONFIG_(TARGET_|PACKAGE_(kmod-mt76|kmod-mt7615|kmod-mt7603|luci|iw))' .config | sort >&2 || true
+              cp .config ../generated.config
+              exit 1
+            fi
+          }
+
+          validate_config CONFIG_TARGET_ramips_mt7621_DEVICE_dlink_dir-2150-a1
+          validate_config CONFIG_PACKAGE_kmod-mt7603
+          validate_config CONFIG_PACKAGE_kmod-mt7615-firmware
+          validate_config CONFIG_PACKAGE_kmod-mt7615e
+          validate_config CONFIG_PACKAGE_luci
+          validate_config CONFIG_PACKAGE_iw
           echo "OpenWrt configuration validated."
 
       - name: Download source packages
@@ -142,9 +155,9 @@ jobs:
           echo "MT7615 eBF patch is present in mt7615-common.ko."
 
           IMAGES="$(find bin/targets/ramips/mt7621 -maxdepth 1 -type f \
-            -name '*xiaomi_redmi-router-ac2100*' | sort)"
+            -name '*dlink_dir-2150-a1*' | sort)"
           if [ -z "$IMAGES" ]; then
-            echo "ERROR: No firmware images found for xiaomi_redmi-router-ac2100" >&2
+            echo "ERROR: No firmware images found for dlink_dir-2150-a1" >&2
             exit 1
           fi
           echo "$IMAGES"
@@ -170,7 +183,7 @@ jobs:
             echo ""
             echo "- **OpenWrt branch/ref:** \`$OPENWRT_REF\`"
             echo "- **OpenWrt commit:** \`$OPENWRT_COMMIT\`"
-            echo "- **Device:** Xiaomi Redmi Router AC2100 (ramips/mt7621)"
+            echo "- **Device:** D-Link DIR-2150 A1 (ramips/mt7621)"
             echo "- **Patch:** \`999-mt7615-experimental-txbf-25.12.patch\` (SHA-256 verified)"
             echo "- **Runtime parameters:** \`txbf=1 txbf_snd_ms=100\`"
             echo ""
@@ -184,7 +197,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: openwrt-25.12-mt7615-ebf-redmi-ac2100-run-${{ github.run_number }}
+          name: openwrt-25.12-mt7615-ebf-dir-2150-a1-run-${{ github.run_number }}
           path: artifacts/
           retention-days: 14
           if-no-files-found: error
@@ -196,7 +209,9 @@ jobs:
           name: build-logs-run-${{ github.run_number }}
           path: |
             build.log
+            generated.config
             openwrt/logs/
             openwrt/.config
+          include-hidden-files: true
           retention-days: 7
           if-no-files-found: ignore
