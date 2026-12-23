@@ -140,7 +140,6 @@ jobs:
           require_y CONFIG_PACKAGE_luci-app-mtwifi
           require_y CONFIG_PACKAGE_luci
           require_y CONFIG_PACKAGE_iw
-          require_y CONFIG_DRIVER_11N_SUPPORT
           require_y CONFIG_DRIVER_11AC_SUPPORT
 
           # Proprietary interface/profile defaults for MT7603E + MT7615E
@@ -150,7 +149,6 @@ jobs:
 
           require_unset CONFIG_PACKAGE_kmod-mt7603
           require_unset CONFIG_PACKAGE_kmod-mt7615e
-          require_unset CONFIG_PACKAGE_kmod-mt7615-common
           require_unset CONFIG_PACKAGE_kmod-mt7615-firmware
           require_unset CONFIG_PACKAGE_kmod-mt7615d_dbdc
           require_unset CONFIG_PACKAGE_wpad
