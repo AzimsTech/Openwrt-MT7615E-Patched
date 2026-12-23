@@ -170,7 +170,9 @@ jobs:
         run: |
           set -o pipefail
           umask 0022
-          make -j"$(nproc)" 2>&1 | tee ../build.log
+          # Capture per-package compiler output so failures are diagnosable
+          # from the uploaded logs artifact.
+          make -j"$(nproc)" CONFIG_BUILD_LOG=y 2>&1 | tee ../build.log
 
       - name: Verify proprietary driver and firmware images
         working-directory: openwrt
