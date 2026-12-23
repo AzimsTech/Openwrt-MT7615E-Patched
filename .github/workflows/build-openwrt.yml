@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       openwrt_ref:
-        description: "OpenWrt branch or tag to build (default: openwrt-25.12)"
+        description: "OpenWrt branch or tag to build (default: v25.12.6)"
         required: true
-        default: "openwrt-25.12"
+        default: "v25.12.6"
         type: string
   push:
     paths:
@@ -30,7 +30,7 @@ jobs:
 
     env:
       OPENWRT_REPO: https://github.com/openwrt/openwrt.git
-      OPENWRT_REF: ${{ inputs.openwrt_ref || 'openwrt-25.12' }}
+      OPENWRT_REF: ${{ inputs.openwrt_ref || 'v25.12.6' }}
       DEVICE_CONFIG: configs/dlink_dir-2150-a1.config
       PATCH_FILE: patches/999-mt7615-experimental-txbf-25.12.patch
 
@@ -168,12 +168,22 @@ jobs:
             fi
           }
 
-          # Write strings to a file first: piping into "grep -q" under
-          # "set -o pipefail" makes strings fail with SIGPIPE.
+          # Check several patch-specific module parameter names that end up
+          # in the module's parameter strings. Avoid relying solely on a
+          # MODULE_PARM_DESC string from .modinfo.
           check_string 'txbf_snd_ms'
-          check_string 'Experimental explicit VHT TX beamforming'
-          grep -F -m 3 -- 'Experimental explicit VHT TX beamforming' "$STRINGS_FILE" || true
-          echo "MT7615 eBF patch is present in mt7615-common.ko."
+          check_string 'txbf_rearm_mode'
+          check_string 'txbf_wd_pct'
+          check_string 'txbf_ibf'
+          check_string 'mt7615_txbf_restore'
+
+          MCU_C="$(find build_dir -path '*/mt76-*/mt7615/mcu.c' -print -quit)"
+          if [ -z "$MCU_C" ] || \
+             ! grep -Fq 'Experimental explicit VHT TX beamforming (MT7615)' "$MCU_C"; then
+            echo "ERROR: eBF patch markers were not found in $MCU_C" >&2
+            exit 1
+          fi
+          echo "MT7615 eBF patch is present in $MCU_C and mt7615-common.ko."
 
           IMAGES="$(find bin/targets/ramips/mt7621 -maxdepth 1 -type f \
             -name '*dlink_dir-2150-a1*' | sort)"

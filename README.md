@@ -4,7 +4,8 @@ GitHub Actions build of OpenWrt firmware for the **D-Link DIR-2150 A1**
 (`ramips/mt7621`) with the experimental **MT7615 VHT SU explicit beamforming
 (eBF)** patch enabled.
 
-- **OpenWrt source:** `openwrt/openwrt`, branch `openwrt-25.12` (stable snapshot branch, not the `v25.12.6` tag)
+- **OpenWrt source:** `openwrt/openwrt`, pinned to tag `v25.12.6`
+  (kernel 6.12.112, mt76 `39c960c3`), matching the patch author's tested release
 - **Target/device:** `ramips/mt7621` / `dlink_dir-2150-a1`
 - **Patch:** [andhoo/mt7615-vht-su-ebf](https://github.com/andhoo/mt7615-vht-su-ebf)
   (`patches/999-mt7615-experimental-txbf-25.12.patch`)
@@ -17,8 +18,8 @@ GitHub Actions build of OpenWrt firmware for the **D-Link DIR-2150 A1**
 1. Push this repository to GitHub.
 2. Open **Actions** -> **Build OpenWrt MT7615 eBF firmware**.
 3. Click **Run workflow**.
-   - Leave `openwrt_ref` as `openwrt-25.12` to build the latest stable snapshot
-     branch, or enter another OpenWrt branch/tag.
+   - Leave `openwrt_ref` as `v25.12.6` to build the release matching the patch
+     author's tested kernel, or enter another OpenWrt branch/tag.
 4. Wait for the build to finish (typically 1-3 hours on a GitHub-hosted runner).
 5. Download the firmware from the workflow run's **Artifacts** section.
 
@@ -42,7 +43,7 @@ same MT7615 chip family; this repository applies it to the DIR-2150 A1.
 ## What the build does
 
 1. Frees disk space and installs OpenWrt build prerequisites on Ubuntu 24.04.
-2. Clones OpenWrt `openwrt-25.12` (or the selected ref) with the
+2. Clones OpenWrt `v25.12.6` (or the selected ref) with the
    [OpenWrt issue #9545](https://github.com/openwrt/openwrt/issues/9545)
    permission workaround (`umask 0022` and normalized file permissions).
 3. Verifies the patch checksum and copies the patch into
@@ -51,8 +52,9 @@ same MT7615 chip family; this repository applies it to the DIR-2150 A1.
    into the OpenWrt tree.
 5. Updates/installs feeds, expands the configuration with `make defconfig`, and
    builds the firmware from source.
-6. Verifies that `txbf_snd_ms` and the eBF patch strings are present in the
-   built `mt7615-common.ko`.
+6. Verifies that the eBF module parameter markers are present in the
+   built `mt7615-common.ko` and the patch marker is present in the built
+   `mt7615/mcu.c`.
 7. Uploads the firmware images and build configuration.
 
 ## Runtime activation and verification
@@ -90,9 +92,9 @@ Expected capability output includes `SU-BEAMFORMER` and
   one associated station.
 - `txbf_restore=1` is unsafe for same-bandwidth channel switches and is disabled
   by default.
-- The patch is rebased for mt76 `39c960c3` (the version currently used by
-  `openwrt-25.12`). If the branch later bumps mt76, the patch may need rebasing
-  before the build succeeds.
+- The patch is rebased for mt76 `39c960c3` (the version used by `v25.12.6`).
+  If you change `openwrt_ref` and OpenWrt later bumps mt76, the patch may need
+  rebasing before the build succeeds.
 - If you enable extra packages that make the image too large for the device,
   the image assembly step may fail. Start from the included minimal
   configuration.
