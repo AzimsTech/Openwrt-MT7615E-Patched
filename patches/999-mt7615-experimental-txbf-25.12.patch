@@ -1,0 +1,1068 @@
+diff --git a/mt7615/debugfs.c b/mt7615/debugfs.c
+index 0f7b201..e905083 100644
+--- a/mt7615/debugfs.c
++++ b/mt7615/debugfs.c
+@@ -531,6 +531,70 @@ static const struct file_operations fops_ext_mac_addr = {
+ 	.owner = THIS_MODULE,
+ };
+ 
++static ssize_t
++mt7615_txbf_rearm_write(struct file *file, const char __user *userbuf,
++			size_t count, loff_t *ppos)
++{
++	struct mt7615_dev *dev = file->private_data;
++	struct mt76_phy *ext_phy = dev->mt76.phys[MT_BAND1];
++
++	mt7615_mutex_acquire(dev);
++	mt7615_mcu_txbf_restore(dev, &dev->phy);
++	if (ext_phy)
++		mt7615_mcu_txbf_restore(dev, ext_phy->priv);
++	mt7615_mutex_release(dev);
++
++	return count;
++}
++
++static const struct file_operations fops_txbf_rearm = {
++	.open = simple_open,
++	.llseek = generic_file_llseek,
++	.write = mt7615_txbf_rearm_write,
++	.owner = THIS_MODULE,
++};
++
++static int
++mt7615_txbf_sta_read(struct seq_file *s, void *data)
++{
++	struct mt7615_dev *dev = dev_get_drvdata(s->private);
++	struct mt7615_sta *msta;
++	struct ieee80211_sta *sta;
++	struct mt76_wcid *wcid;
++	u8 addr[ETH_ALEN];
++	int i;
++
++	seq_printf(s, "%4s  %-17s %-4s %-4s %5s %9s %5s %6s %4s\n",
++		   "wcid", "mac", "mode", "bf", "snd", "frames", "ebf%",
++		   "rearm", "bad");
++
++	rcu_read_lock();
++	for (i = 0; i < MT7615_WTBL_SIZE - 1; i++) {
++		wcid = rcu_dereference(dev->mt76.wcid[i]);
++		if (!wcid || !wcid->sta)
++			continue;
++
++		msta = container_of(wcid, struct mt7615_sta, wcid);
++		sta = wcid_to_sta(wcid);
++		eth_zero_addr(addr);
++		if (sta)
++			ether_addr_copy(addr, sta->addr);
++
++		seq_printf(s, "%4d  %pM %-4s %-4u %5d %9u %4u%% %6u %4u\n",
++			   i, addr,
++			   msta->txbf_ibf ? "ibf" :
++			   msta->txbf_valid ? "ebf" : "-",
++			   msta->txbf_valid, msta->txbf_snd_req,
++			   msta->txbf_txs_all,
++			   msta->txbf_txs_all ?
++			   msta->txbf_txs_ebf * 100 / msta->txbf_txs_all : 0,
++			   msta->txbf_wd_fix, msta->txbf_wd_bad);
++	}
++	rcu_read_unlock();
++
++	return 0;
++}
++
+ static int
+ mt7663s_sched_quota_read(struct seq_file *s, void *data)
+ {
+@@ -562,6 +626,14 @@ int mt7615_init_debugfs(struct mt7615_dev *dev)
+ 	debugfs_create_devm_seqfile(dev->mt76.dev, "acq", dir,
+ 				    mt7615_queues_acq);
+ 	debugfs_create_file("ampdu_stat", 0400, dir, dev, &mt7615_ampdu_stat_fops);
++	debugfs_create_u32("txbf_txs_all", 0400, dir, &mt7615_txbf_stat[0]);
++	debugfs_create_u32("txbf_txs_ebf", 0400, dir, &mt7615_txbf_stat[1]);
++	debugfs_create_u32("txbf_txs_ibf", 0400, dir, &mt7615_txbf_stat[2]);
++	debugfs_create_u32("txbf_restores", 0400, dir, &mt7615_txbf_restores);
++	debugfs_create_u32("txbf_wd_fixes", 0400, dir, &mt7615_txbf_wd_fixes);
++	debugfs_create_devm_seqfile(dev->mt76.dev, "txbf_sta", dir,
++				    mt7615_txbf_sta_read);
++	debugfs_create_file("txbf_rearm", 0200, dir, dev, &fops_txbf_rearm);
+ 	debugfs_create_file("scs", 0600, dir, dev, &fops_scs);
+ 	debugfs_create_file("dbdc", 0600, dir, dev, &fops_dbdc);
+ 	debugfs_create_file("fw_debug", 0600, dir, dev, &fops_fw_debug);
+diff --git a/mt7615/eeprom.c b/mt7615/eeprom.c
+index d6828e1..a78b186 100644
+--- a/mt7615/eeprom.c
++++ b/mt7615/eeprom.c
+@@ -168,6 +168,8 @@ static void mt7615_eeprom_parse_hw_cap(struct mt7615_dev *dev)
+ 	dev->chainmask = BIT(tx_mask) - 1;
+ 	dev->mphy.antenna_mask = dev->chainmask;
+ 	dev->mphy.chainmask = dev->chainmask;
++	/* init_device set caps before chainmask was known */
++	mt7615_cap_txbf(dev);
+ }
+ 
+ static int mt7663_eeprom_get_target_power_index(struct mt7615_dev *dev,
+diff --git a/mt7615/init.c b/mt7615/init.c
+index e437e08..72ee906 100644
+--- a/mt7615/init.c
++++ b/mt7615/init.c
+@@ -321,6 +321,9 @@ void mt7615_init_work(struct mt7615_dev *dev)
+ 	mt7615_mcu_set_eeprom(dev);
+ 	mt7615_mac_init(dev);
+ 	mt7615_phy_init(dev);
++	if (mt7615_txbf && is_mt7615(&dev->mt76) &&
++	    mt7615_mcu_set_txbf(dev))
++		dev_warn(dev->mt76.dev, "txbf: enabling eBF failed\n");
+ 	mt76_connac_mcu_del_wtbl_all(&dev->mt76);
+ 	mt7615_check_offload_capability(dev);
+ }
+@@ -416,6 +419,24 @@ mt7615_init_wiphy(struct ieee80211_hw *hw)
+ 			IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK;
+ }
+ 
++void mt7615_cap_txbf(struct mt7615_dev *dev)
++{
++	u32 *cap = &dev->mphy.sband_5g.sband.vht_cap.cap;
++	int sts = hweight8(dev->mphy.chainmask);
++
++	*cap &= ~(IEEE80211_VHT_CAP_SU_BEAMFORMER_CAPABLE |
++		  IEEE80211_VHT_CAP_SOUNDING_DIMENSIONS_MASK);
++
++	/* SU beamformer only: beamformee would also need
++	 * MT_WF_RFCR1_DROP_BF_POLL cleared in the rx filter
++	 */
++	if (!mt7615_txbf || !is_mt7615(&dev->mt76) || sts < 2)
++		return;
++
++	*cap |= IEEE80211_VHT_CAP_SU_BEAMFORMER_CAPABLE |
++		FIELD_PREP(IEEE80211_VHT_CAP_SOUNDING_DIMENSIONS_MASK, sts - 1);
++}
++
+ static void
+ mt7615_cap_dbdc_enable(struct mt7615_dev *dev)
+ {
+@@ -430,6 +451,7 @@ mt7615_cap_dbdc_enable(struct mt7615_dev *dev)
+ 	dev->mphy.hw->wiphy->available_antennas_rx = dev->mphy.chainmask;
+ 	dev->mphy.hw->wiphy->available_antennas_tx = dev->mphy.chainmask;
+ 	mt76_set_stream_caps(&dev->mphy, true);
++	mt7615_cap_txbf(dev);
+ }
+ 
+ static void
+@@ -443,6 +465,7 @@ mt7615_cap_dbdc_disable(struct mt7615_dev *dev)
+ 	dev->mphy.hw->wiphy->available_antennas_rx = dev->chainmask;
+ 	dev->mphy.hw->wiphy->available_antennas_tx = dev->chainmask;
+ 	mt76_set_stream_caps(&dev->mphy, true);
++	mt7615_cap_txbf(dev);
+ }
+ 
+ u32 mt7615_reg_map(struct mt7615_dev *dev, u32 addr)
+diff --git a/mt7615/mac.c b/mt7615/mac.c
+index d347839..bfb93b6 100644
+--- a/mt7615/mac.c
++++ b/mt7615/mac.c
+@@ -1306,6 +1306,13 @@ static bool mt7615_fill_txs(struct mt7615_dev *dev, struct mt7615_sta *sta,
+ 
+ 	txs = le32_to_cpu(txs_data[1]);
+ 	ampdu = txs & MT_TXS1_AMPDU;
++	mt7615_txbf_stat[0]++;
++	mt7615_txbf_stat[1] += !!(txs & MT_TXS1_E_TXBF);
++	mt7615_txbf_stat[2] += !!(txs & MT_TXS1_I_TXBF);
++	if (sta) {
++		sta->txbf_txs_all++;
++		sta->txbf_txs_ebf += !!(txs & MT_TXS1_E_TXBF);
++	}
+ 
+ 	txs = le32_to_cpu(txs_data[3]);
+ 	count = FIELD_GET(MT_TXS3_TX_COUNT, txs);
+@@ -2082,6 +2089,11 @@ void mt7615_mac_work(struct work_struct *work)
+ 		mt7615_mac_scs_check(phy);
+ 	}
+ 
++	/* per-station eBF watchdog: runs every mac_work tick (100 ms / 333 ms)
++	 * and may rearm a station that silently stopped being beamformed
++	 */
++	mt7615_txbf_watchdog(phy);
++
+ 	mt7615_mutex_release(phy->dev);
+ 
+ 	mt76_tx_status_check(mphy->dev, false);
+diff --git a/mt7615/main.c b/mt7615/main.c
+index fc619ac..d262a40 100644
+--- a/mt7615/main.c
++++ b/mt7615/main.c
+@@ -309,6 +309,10 @@ int mt7615_set_channel(struct mt76_phy *mphy)
+ 	if (ret)
+ 		goto out;
+ 
++	/* BF state is channel bound: replay it after the switch */
++	if (mt7615_txbf_restore)
++		mt7615_mcu_txbf_restore(dev, phy);
++
+ 	mt7615_mac_cca_stats_reset(phy);
+ 	ret = mt7615_mcu_set_sku_en(phy, true);
+ 	if (ret)
+@@ -714,6 +718,17 @@ static void mt7615_sta_rate_tbl_update(struct ieee80211_hw *hw,
+ 	if (!sta_rates)
+ 		return;
+ 
++	/* vendor ETxBfEnCond=2: an eBF station whose top rate drops gets an
++	 * extra sounding. The MCU message is sent from mt7615_mac_work(),
++	 * since this path runs under the tx spinlock.
++	 */
++	if (msta->txbf_valid && !msta->txbf_ibf &&
++	    msta->rates[0].idx >= 0 && sta_rates->rate[0].idx >= 0 &&
++	    (msta->rates[0].flags & IEEE80211_TX_RC_VHT_MCS) &&
++	    (sta_rates->rate[0].flags & IEEE80211_TX_RC_VHT_MCS) &&
++	    sta_rates->rate[0].idx < msta->rates[0].idx)
++		msta->txbf_snd_req = true;
++
+ 	spin_lock_bh(&dev->mt76.lock);
+ 	for (i = 0; i < ARRAY_SIZE(msta->rates); i++) {
+ 		msta->rates[i].idx = sta_rates->rate[i].idx;
+@@ -1013,6 +1028,8 @@ mt7615_set_antenna(struct ieee80211_hw *hw, int radio_idx,
+ 	phy->mt76->chainmask = tx_ant;
+ 
+ 	mt76_set_stream_caps(phy->mt76, true);
++	if (!ext_phy)
++		mt7615_cap_txbf(dev);
+ 
+ 	mt7615_mutex_release(dev);
+ 
+diff --git a/mt7615/mcu.c b/mt7615/mcu.c
+index ff57ede..8b954ac 100644
+--- a/mt7615/mcu.c
++++ b/mt7615/mcu.c
+@@ -16,6 +16,112 @@ module_param(prefer_offload_fw, bool, 0644);
+ MODULE_PARM_DESC(prefer_offload_fw,
+ 		 "Prefer client mode offload firmware (MT7663)");
+ 
++bool mt7615_txbf;
++module_param_named(txbf, mt7615_txbf, bool, 0444);
++MODULE_PARM_DESC(txbf, "Experimental explicit VHT TX beamforming (MT7615)");
++
++/* module globals, not part of struct mt7615_dev (see mt7615.h) */
++u32 mt7615_txbf_stat[3];
++u32 mt7615_txbf_restores;
++u32 mt7615_txbf_wd_fixes;
++
++static uint txbf_snd_ms = 100;
++module_param(txbf_snd_ms, uint, 0644);
++MODULE_PARM_DESC(txbf_snd_ms, "Per-station sounding interval in ms (0: firmware decides)");
++
++/* implicit BF: 0 = off, 1 = only for 5 GHz VHT stations that cannot do SU
++ * eBF, 2 = force iBF for every 5 GHz VHT station (A/B measurement only).
++ * eBF and iBF are mutually exclusive per station, as in the vendor driver.
++ */
++static uint txbf_ibf;
++module_param(txbf_ibf, uint, 0644);
++MODULE_PARM_DESC(txbf_ibf,
++		 "Experimental implicit TX beamforming (0: off, 1: non-eBF stations, 2: force)");
++
++/* last eBF/iBF hw enable status we announced to the firmware; the firmware
++ * keeps this globally, so a runtime txbf_ibf change needs a resend (done on
++ * the next station that actually asks for iBF)
++ */
++static bool txbf_hw_ibf;
++
++static int
++mt7615_mcu_txbf_hw_status(struct mt7615_dev *dev, bool ibf)
++{
++	struct {
++		u8 action;
++		bool ebf;
++		bool ibf;
++		u8 rsv;
++	} __packed en = {
++		.action = MT_BF_HW_ENABLE_STATUS_UPDATE,
++		.ebf = true,
++		.ibf = ibf,
++	};
++
++	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(TXBF_ACTION), &en,
++				 sizeof(en), true);
++}
++
++/* off by default: enables the replay hooks in mt7615_set_channel() and
++ * mt7615_mac_reset_work(); the debugfs "txbf_rearm" file always works
++ */
++bool mt7615_txbf_restore;
++module_param_named(txbf_restore, mt7615_txbf_restore, bool, 0644);
++MODULE_PARM_DESC(txbf_restore, "Replay per-station eBF state after reset / channel switch");
++EXPORT_SYMBOL_GPL(mt7615_txbf_restore);
++
++/* how the replay rebuilds per-station state:
++ * 0: STA_REC_BF + apply + sounding (default, safe with several stations)
++ * 1: apply + sounding only
++ * 2: WTBL_BF + apply + sounding (clears BF state when >1 station is active)
++ * 3+: legacy replay: global BF_PROCESSING + STA_REC_BF + WTBL_BF + apply
++ */
++static uint txbf_rearm_mode;
++module_param(txbf_rearm_mode, uint, 0644);
++MODULE_PARM_DESC(txbf_rearm_mode,
++		 "eBF replay mode (0: sta rec, 1: apply, 2: +wtbl, 3: legacy full)");
++
++/* automatic recovery: a station that keeps sending data without the eBF bit
++ * is rearmed with the safe mode-0 replay (STA_REC_BF + apply + sounding).
++ * 0 = off; the debugfs "txbf_rearm" file is always available.
++ */
++static uint txbf_wd = 1;
++module_param(txbf_wd, uint, 0644);
++MODULE_PARM_DESC(txbf_wd, "Automatic per-station eBF recovery (0: off)");
++
++/* minimum number of data frames in one watchdog window (one mac_work tick:
++ * 100 ms, or 333 ms with runtime PM enabled) before eBF is judged
++ */
++static uint txbf_wd_min = 16;
++module_param(txbf_wd_min, uint, 0644);
++MODULE_PARM_DESC(txbf_wd_min, "Watchdog: minimum data frames per window");
++
++static uint txbf_wd_pct = 50;
++module_param(txbf_wd_pct, uint, 0644);
++MODULE_PARM_DESC(txbf_wd_pct, "Watchdog: minimum eBF percentage per window");
++
++static uint txbf_wd_bad = 3;
++module_param(txbf_wd_bad, uint, 0644);
++MODULE_PARM_DESC(txbf_wd_bad, "Watchdog: consecutive bad windows before rearm");
++
++/* a rearm needs a few windows to show effect, and a station that cannot be
++ * recovered (e.g. after a bad channel switch) must not be rearmed forever
++ */
++static uint txbf_wd_max = 3;
++module_param(txbf_wd_max, uint, 0644);
++MODULE_PARM_DESC(txbf_wd_max, "Watchdog: rearms before backing off");
++
++static uint txbf_wd_skip = 10;
++module_param(txbf_wd_skip, uint, 0644);
++MODULE_PARM_DESC(txbf_wd_skip, "Watchdog: windows to skip after a rearm");
++
++/* extra one-shot sounding when mac80211 lowers the station's rate
++ * (vendor ETxBfEnCond=2); requested by mt7615_sta_rate_tbl_update()
++ */
++static uint txbf_snd_rc = 1;
++module_param(txbf_snd_rc, uint, 0644);
++MODULE_PARM_DESC(txbf_snd_rc, "Extra sounding after a station rate drop");
++
+ struct mt7615_patch_hdr {
+ 	char build_date[16];
+ 	char platform[4];
+@@ -836,6 +942,525 @@ mt7615_mcu_wtbl_rx_ba(struct mt7615_dev *dev,
+ 				     MCU_EXT_CMD(WTBL_UPDATE), true);
+ }
+ 
++static bool
++mt7615_sta_txbf(struct mt7615_phy *phy, struct ieee80211_sta *sta)
++{
++	struct ieee80211_sta_vht_cap *pc = &sta->deflink.vht_cap;
++	u32 vc = phy->mt76->sband_5g.sband.vht_cap.cap;
++
++	return mt7615_txbf && is_mt7615(phy->mt76->dev) &&
++	       hweight8(phy->mt76->chainmask) > 1 && pc->vht_supported &&
++	       (pc->cap & IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE) &&
++	       (vc & IEEE80211_VHT_CAP_SU_BEAMFORMER_CAPABLE);
++}
++
++/* iBF needs neither a beamformee-capable station nor sounding; it only needs
++ * VHT on 5 GHz, since the calibration groups and the WTBL bit we use are 5 GHz
++ * VHT only (HT/2.4 GHz stays out of scope).
++ */
++static bool
++mt7615_sta_txbf_ibf(struct mt7615_phy *phy, struct ieee80211_sta *sta)
++{
++	struct ieee80211_sta_vht_cap *pc = &sta->deflink.vht_cap;
++	u32 vc = phy->mt76->sband_5g.sband.vht_cap.cap;
++	struct ieee80211_channel *chan = phy->mt76->chandef.chan;
++
++	if (!txbf_ibf || !mt7615_txbf || !is_mt7615(phy->mt76->dev) ||
++	    hweight8(phy->mt76->chainmask) < 2 || !pc->vht_supported ||
++	    !(vc & IEEE80211_VHT_CAP_SU_BEAMFORMER_CAPABLE))
++		return false;
++
++	if (!chan || chan->band != NL80211_BAND_5GHZ)
++		return false;
++
++	if (txbf_ibf >= 2)
++		return true;
++
++	return !(pc->cap & IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE);
++}
++
++/* vendor fw_cmd.c WTBL_BF: per-station "send VHT data with eBF/iBF" bit */
++static void
++mt7615_mcu_wtbl_bf_tlv(struct sk_buff *skb, void *wtbl_tlv, bool ibf)
++{
++	struct wtbl_bf *bf;
++
++	bf = (struct wtbl_bf *)mt76_connac_mcu_add_nested_tlv(skb, WTBL_BF,
++							      sizeof(*bf),
++							      wtbl_tlv, NULL);
++	if (ibf)
++		bf->ibf_vht = 1;
++	else
++		bf->ebf_vht = 1;
++}
++
++static const u8 mt7615_txbf_mem_20m[4][4] = {
++	{ 0, 0, 0, 0 }, { 1, 1, 0, 0 }, { 2, 4, 4, 0 }, { 3, 5, 6, 0 },
++};
++static const u8 mt7615_txbf_mem_bw[4] = { 0, 1, 2, 2 };
++
++/* mirrors vendor mt_AsicBfStaRecUpdate() for VHT iBF; the phase calibration
++ * itself stays in the EEPROM that mt7615_mcu_set_eeprom() downloads, so no
++ * board-specific data ends up in this source.
++ */
++static void
++mt7615_sta_bf_rec_ibf(struct mt7615_phy *phy, struct ieee80211_sta *sta,
++		      struct mt7615_sta_rec_bf *bf)
++{
++	u16 mcs_map = le16_to_cpu(sta->deflink.vht_cap.vht_mcs.tx_mcs_map);
++	u8 tx_ant = hweight8(phy->mt76->chainmask) - 1;
++	u8 nss = 0, bw;
++	int i;
++
++	/* vendor uses the peer TX map for the iBF column count */
++	for (i = 1; i < 4; i++)
++		if (((mcs_map >> (2 * i)) & 3) != IEEE80211_VHT_MCS_NOT_SUPPORTED)
++			nss = i;
++
++	bw = min_t(u8, sta->deflink.bandwidth, IEEE80211_STA_RX_BW_160);
++
++	memset(bf, 0, sizeof(*bf));
++	bf->tag = cpu_to_le16(STA_REC_BF);
++	bf->len = cpu_to_le16(sizeof(*bf));
++	bf->pfmu = cpu_to_le16(0xffff);
++	bf->bf_cap = 0;		/* vendor: 0 = iBF, 1 = eBF */
++	bf->tx_mode = 4;	/* VHT */
++	bf->nrow = tx_ant;
++	bf->ncol = min(nss, tx_ant);
++	bf->bw = bw;
++	bf->ibf_timeout = (bw <= IEEE80211_STA_RX_BW_40 && !bf->ncol) ? 0x48 : 0x18;
++	bf->ibf_dbw = bw;
++	bf->ibf_ncol = nss;	/* vendor keeps the unclamped peer count here */
++	bf->ibf_nrow = tx_ant;
++}
++
++/* mirrors vendor mt_AsicBfStaRecUpdate() for VHT eBF */
++static bool
++mt7615_sta_bf_rec(struct mt7615_phy *phy, struct ieee80211_sta *sta,
++		  struct mt7615_sta_rec_bf *bf, bool *ibf)
++{
++	struct ieee80211_sta_vht_cap *pc = &sta->deflink.vht_cap;
++	u32 vc = phy->mt76->sband_5g.sband.vht_cap.cap;
++	u16 mcs_map = le16_to_cpu(pc->vht_mcs.rx_mcs_map);
++	u8 tx_ant = hweight8(phy->mt76->chainmask) - 1;
++	u8 nss = 0, bw;
++	int i;
++
++	BUILD_BUG_ON(sizeof(*bf) != 36);
++
++	/* txbf_ibf=2 forces iBF even for an eBF-capable station (A/B test);
++	 * otherwise eBF keeps precedence and iBF is only the fallback.
++	 */
++	if (!mt7615_sta_txbf(phy, sta) || txbf_ibf >= 2) {
++		if (!mt7615_sta_txbf_ibf(phy, sta))
++			return false;
++
++		*ibf = true;
++		mt7615_sta_bf_rec_ibf(phy, sta, bf);
++		return true;
++	}
++
++	*ibf = false;
++
++	for (i = 1; i < 4; i++)
++		if (((mcs_map >> (2 * i)) & 3) != IEEE80211_VHT_MCS_NOT_SUPPORTED)
++			nss = i;
++
++	bw = min_t(u8, sta->deflink.bandwidth, IEEE80211_STA_RX_BW_160);
++
++	memset(bf, 0, sizeof(*bf));
++	bf->tag = cpu_to_le16(STA_REC_BF);
++	bf->len = cpu_to_le16(sizeof(*bf));
++	bf->pfmu = cpu_to_le16(0xffff);
++	bf->bf_cap = 1;
++	bf->sounding_phy = 1;	/* OFDM */
++	bf->ndpa_rate = 9;	/* OFDM 24M */
++	bf->ndp_rate = 0;	/* MCS0 */
++	bf->rept_poll_rate = 9;	/* OFDM 24M */
++	bf->tx_mode = 4;	/* VHT */
++	bf->nrow = min3((int)FIELD_GET(IEEE80211_VHT_CAP_SOUNDING_DIMENSIONS_MASK, vc),
++			(int)FIELD_GET(IEEE80211_VHT_CAP_BEAMFORMEE_STS_MASK, pc->cap),
++			(int)tx_ant);
++	bf->ncol = min(nss, bf->nrow);
++	bf->bw = bw;
++	bf->mem_20m = mt7615_txbf_mem_20m[tx_ant][bf->ncol];
++	bf->mem_total = bf->mem_20m * mt7615_txbf_mem_bw[bw];
++	bf->ibf_timeout = 0x18;
++	bf->ibf_dbw = bw;
++	bf->ibf_ncol = bf->ncol;
++	bf->ibf_nrow = tx_ant;
++
++	return true;
++}
++
++static void
++mt7615_mcu_sta_bf_tlv(struct mt7615_phy *phy, struct sk_buff *skb,
++		      struct mt7615_sta *msta, struct ieee80211_sta *sta)
++{
++	struct mt7615_sta_rec_bf rec;
++	struct mt7615_sta_rec_bf *bf;
++	bool ibf;
++
++	if (!mt7615_sta_bf_rec(phy, sta, &rec, &ibf)) {
++		msta->txbf_valid = false;
++		msta->txbf_ibf = false;
++		return;
++	}
++
++	bf = (struct mt7615_sta_rec_bf *)
++	     mt76_connac_mcu_add_tlv(skb, STA_REC_BF, sizeof(*bf));
++	*bf = rec;
++
++	msta->txbf_rec = rec;
++	msta->txbf_ibf = ibf;
++	msta->txbf_valid = true;
++}
++
++static int mt7615_mcu_txbf_apply(struct mt7615_dev *dev, u8 wlan_idx,
++				 bool ebf, bool ibf)
++{
++	struct {
++		u8 action;
++		u8 wlan_idx;
++		bool ebf;
++		bool ibf;
++		bool mu;
++		bool phase_cal;
++		u8 rsv[2];
++	} __packed req = {
++		.action = MT_BF_DATA_PACKET_APPLY,
++		.wlan_idx = wlan_idx,
++		.ebf = ebf,
++		.ibf = ibf,
++	};
++	int ret;
++
++	/* announce iBF once, the first time a station really uses it */
++	if (ibf && !txbf_hw_ibf) {
++		ret = mt7615_mcu_txbf_hw_status(dev, true);
++		if (ret)
++			return ret;
++		txbf_hw_ibf = true;
++	}
++
++	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(TXBF_ACTION), &req,
++				 sizeof(req), true);
++}
++
++/* vendor CmdETxBfSoundingPeriodicTriggerCtrl() */
++static int
++mt7615_mcu_txbf_sounding(struct mt7615_dev *dev, u8 mode, int wlan_idx,
++			 u32 period)
++{
++	struct {
++		u8 action;
++		u8 snd_mode;
++		u8 sta_num;
++		u8 rsv;
++		u8 wlan_idx[4];
++		__le32 snd_period;	/* ms */
++	} __packed req = {
++		.action = MT_BF_SOUNDING_ON,
++		.snd_mode = mode,
++		.snd_period = cpu_to_le32(period),
++	};
++
++	if (wlan_idx >= 0) {
++		req.sta_num = 1;
++		req.wlan_idx[0] = wlan_idx;
++	}
++
++	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(TXBF_ACTION), &req,
++				 sizeof(req), true);
++}
++
++/* vendor init: sounding in BF_PROCESSING mode, then report eBF/iBF hw enabled */
++int mt7615_mcu_set_txbf(struct mt7615_dev *dev)
++{
++	int ret;
++
++	ret = mt7615_mcu_txbf_sounding(dev, MT_BF_PROCESSING, -1, 0);
++	if (ret)
++		return ret;
++
++	ret = mt7615_mcu_txbf_hw_status(dev, txbf_ibf != 0);
++	if (!ret)
++		txbf_hw_ibf = txbf_ibf != 0;
++
++	return ret;
++}
++
++static u8 mt7615_txbf_bw(struct mt7615_phy *phy)
++{
++	switch (phy->mt76->chandef.width) {
++	case NL80211_CHAN_WIDTH_40:
++		return IEEE80211_STA_RX_BW_40;
++	case NL80211_CHAN_WIDTH_80:
++		return IEEE80211_STA_RX_BW_80;
++	case NL80211_CHAN_WIDTH_80P80:
++	case NL80211_CHAN_WIDTH_160:
++		return IEEE80211_STA_RX_BW_160;
++	default:
++		return IEEE80211_STA_RX_BW_20;
++	}
++}
++
++static int
++mt7615_mcu_txbf_sta_rearm(struct mt7615_dev *dev, struct mt7615_phy *phy,
++			  u8 idx, u8 mode)
++{
++	struct mt7615_sta_rec_bf rec;
++	struct mt76_vif_link mvif = {};
++	struct mt76_wcid wcid = {
++		.idx = idx,
++		.sta = 1,
++	};
++	struct mt7615_sta *msta;
++	struct mt76_wcid *wcidp;
++	struct sk_buff *skb;
++	struct wtbl_req_hdr *wtbl_hdr;
++	bool w_rec = false, w_wtbl = false, w_apply = false, ibf;
++	u8 bw;
++	int err;
++
++	rcu_read_lock();
++	wcidp = rcu_dereference(dev->mt76.wcid[idx]);
++	if (!wcidp || !wcidp->sta) {
++		rcu_read_unlock();
++		return 0;
++	}
++	msta = container_of(wcidp, struct mt7615_sta, wcid);
++	if (!msta->txbf_valid) {
++		rcu_read_unlock();
++		return 0;
++	}
++
++	rec = msta->txbf_rec;
++	ibf = msta->txbf_ibf;
++	mvif.idx = msta->txbf_bss_idx;
++	mvif.omac_idx = msta->txbf_omac_idx;
++	rcu_read_unlock();
++
++	switch (mode) {
++	case 0:	/* default: STA_REC_BF + apply + sounding */
++		w_rec = true;
++		w_apply = true;
++		break;
++	case 1:	/* apply + sounding */
++		w_apply = true;
++		break;
++	case 2:	/* WTBL_BF + apply + sounding */
++		w_wtbl = true;
++		w_apply = true;
++		break;
++	default: /* legacy: global BF_PROCESSING + full per-station replay */
++		w_rec = true;
++		w_wtbl = true;
++		w_apply = true;
++		break;
++	}
++
++	if (w_rec) {
++		/* the record is channel-width specific; never overstate it */
++		bw = min(rec.bw, mt7615_txbf_bw(phy));
++		if (bw != rec.bw) {
++			rec.bw = bw;
++			rec.mem_total = rec.mem_20m * mt7615_txbf_mem_bw[bw];
++			rec.ibf_dbw = bw;
++		}
++
++		skb = mt76_connac_mcu_alloc_sta_req(&dev->mt76, &mvif, &wcid);
++		if (IS_ERR(skb))
++			return PTR_ERR(skb);
++
++		*(struct mt7615_sta_rec_bf *)
++			mt76_connac_mcu_add_tlv(skb, STA_REC_BF, sizeof(rec)) = rec;
++		err = mt76_mcu_skb_send_msg(&dev->mt76, skb,
++					   MCU_EXT_CMD(STA_REC_UPDATE), true);
++		if (err < 0)
++			return err;
++	}
++
++	if (w_wtbl) {
++		skb = NULL;
++		wtbl_hdr = mt76_connac_mcu_alloc_wtbl_req(&dev->mt76, &wcid,
++							  WTBL_SET, NULL, &skb);
++		if (IS_ERR(wtbl_hdr))
++			return PTR_ERR(wtbl_hdr);
++
++		mt7615_mcu_wtbl_bf_tlv(skb, wtbl_hdr, ibf);
++		err = mt76_mcu_skb_send_msg(&dev->mt76, skb,
++					   MCU_EXT_CMD(WTBL_UPDATE), true);
++		if (err < 0)
++			return err;
++	}
++
++	if (!w_apply)
++		return 0;
++
++	err = mt7615_mcu_txbf_apply(dev, idx, !ibf, ibf);
++	if (err || ibf || !txbf_snd_ms)
++		return err;
++
++	return mt7615_mcu_txbf_sounding(dev, MT_BF_SU_PERIODIC_SOUNDING, idx,
++					txbf_snd_ms);
++}
++
++/* replay firmware-global + per-station eBF state after a firmware reset or a
++ * channel switch; the record builder is shared with the assoc path
++ */
++int mt7615_mcu_txbf_restore(struct mt7615_dev *dev, struct mt7615_phy *phy)
++{
++	u8 idxs[MT7615_WTBL_SIZE];
++	u8 band_idx = phy == &dev->phy ? 0 : 1;
++	struct mt7615_sta *msta;
++	struct mt76_wcid *wcid;
++	int i, n = 0;
++
++	if (!mt7615_txbf || !is_mt7615(&dev->mt76) ||
++	    hweight8(phy->mt76->chainmask) < 2)
++		return 0;
++
++	rcu_read_lock();
++	for (i = 0; i < MT7615_WTBL_SIZE - 1; i++) {
++		wcid = rcu_dereference(dev->mt76.wcid[i]);
++		if (!wcid || !wcid->sta || wcid->phy_idx != band_idx)
++			continue;
++		msta = container_of(wcid, struct mt7615_sta, wcid);
++		if (msta->txbf_valid)
++			idxs[n++] = i;
++	}
++	rcu_read_unlock();
++
++	if (!n)
++		return 0;
++
++	dev_info(dev->mt76.dev, "txbf: %d station(s) hersteld (mode %u)\n",
++		 n, txbf_rearm_mode);
++
++	if (txbf_rearm_mode >= 3 && mt7615_mcu_set_txbf(dev))
++		dev_warn_ratelimited(dev->mt76.dev,
++				     "txbf: herstel BF_PROCESSING faalde\n");
++
++	for (i = 0; i < n; i++) {
++		int err = mt7615_mcu_txbf_sta_rearm(dev, phy, idxs[i],
++						    txbf_rearm_mode);
++
++		if (err)
++			dev_warn_ratelimited(dev->mt76.dev,
++					     "txbf: herstel wcid %d faalde: %d\n",
++					     idxs[i], err);
++	}
++
++	mt7615_txbf_restores++;
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mt7615_mcu_txbf_restore);
++
++/* O3/O6: per-station watchdog plus extra (rate-drop) sounding, called from
++ * mt7615_mac_work() while the mcu mutex is held. MCU messages may sleep, so
++ * the RCU walk only collects work and the replays run afterwards.
++ */
++void mt7615_txbf_watchdog(struct mt7615_phy *phy)
++{
++	struct mt7615_dev *dev = phy->dev;
++	u8 band_idx = phy == &dev->phy ? 0 : 1;
++	u8 fix[MT7615_WTBL_SIZE], snd[MT7615_WTBL_SIZE];
++	struct mt7615_sta *msta;
++	struct mt76_wcid *wcid;
++	int i, n_fix = 0, n_snd = 0;
++
++	if (!mt7615_txbf)
++		return;
++
++	rcu_read_lock();
++	for (i = 0; i < MT7615_WTBL_SIZE - 1; i++) {
++		u32 d_all, d_ebf;
++
++		wcid = rcu_dereference(dev->mt76.wcid[i]);
++		if (!wcid || !wcid->sta || wcid->phy_idx != band_idx)
++			continue;
++
++		msta = container_of(wcid, struct mt7615_sta, wcid);
++		if (!msta->txbf_valid || msta->txbf_ibf)
++			continue;
++
++		if (msta->txbf_snd_req) {
++			msta->txbf_snd_req = false;
++			if (txbf_snd_rc && txbf_snd_ms)
++				snd[n_snd++] = i;
++		}
++
++		d_all = msta->txbf_txs_all - msta->txbf_wd_all;
++		d_ebf = msta->txbf_txs_ebf - msta->txbf_wd_ebf;
++		msta->txbf_wd_all = msta->txbf_txs_all;
++		msta->txbf_wd_ebf = msta->txbf_txs_ebf;
++
++		/* the cooldown runs down even when the station is quiet */
++		if (msta->txbf_wd_cool) {
++			msta->txbf_wd_cool--;
++			continue;
++		}
++
++		if (!txbf_wd || d_all < txbf_wd_min)
++			continue;
++
++		if (100 * d_ebf >= txbf_wd_pct * d_all) {
++			msta->txbf_wd_bad = 0;
++			msta->txbf_wd_fix = 0;
++			continue;
++		}
++
++		if (++msta->txbf_wd_bad < txbf_wd_bad)
++			continue;
++
++		msta->txbf_wd_bad = 0;
++
++		if (msta->txbf_wd_fix >= txbf_wd_max) {
++			/* rearms do not bring this station back (e.g. a bad
++			 * channel switch): back off so a dead BF state cannot
++			 * cause an endless stream of MCU replays
++			 */
++			msta->txbf_wd_fix = 0;
++			msta->txbf_wd_cool = 6 * txbf_wd_skip;
++			dev_info_ratelimited(dev->mt76.dev,
++					     "txbf: wcid %d herstelt niet, pauze\n",
++					     i);
++			continue;
++		}
++
++		msta->txbf_wd_fix++;
++		msta->txbf_wd_cool = txbf_wd_skip;
++		fix[n_fix++] = i;
++	}
++	rcu_read_unlock();
++
++	for (i = 0; i < n_snd; i++)
++		if (mt7615_mcu_txbf_sounding(dev, MT_BF_SU_PERIODIC_SOUNDING,
++					     snd[i], txbf_snd_ms))
++			dev_warn_ratelimited(dev->mt76.dev,
++					     "txbf: extra sounding wcid %d faalde\n",
++					     snd[i]);
++
++	for (i = 0; i < n_fix; i++) {
++		int err = mt7615_mcu_txbf_sta_rearm(dev, phy, fix[i], 0);
++
++		if (err) {
++			dev_warn_ratelimited(dev->mt76.dev,
++					     "txbf: watchdog wcid %d faalde: %d\n",
++					     fix[i], err);
++			continue;
++		}
++		mt7615_txbf_wd_fixes++;
++	}
++
++	if (n_fix)
++		dev_info_ratelimited(dev->mt76.dev,
++				     "txbf: watchdog herstelde %d station(s)\n",
++				     n_fix);
++}
++
+ static int
+ mt7615_mcu_wtbl_sta_add(struct mt7615_phy *phy, struct ieee80211_vif *vif,
+ 			struct ieee80211_sta *sta, bool enable)
+@@ -867,9 +1492,18 @@ mt7615_mcu_wtbl_sta_add(struct mt7615_phy *phy, struct ieee80211_vif *vif,
+ 	conn_state = enable ? CONN_STATE_PORT_SECURE : CONN_STATE_DISCONNECT;
+ 	mt76_connac_mcu_sta_basic_tlv(&dev->mt76, sskb, &vif->bss_conf,
+ 				      link_sta, conn_state, new_entry);
+-	if (enable && sta)
++	if (enable && sta) {
+ 		mt76_connac_mcu_sta_tlv(phy->mt76, sskb, sta, vif, 0,
+ 					MT76_STA_INFO_STATE_ASSOC);
++		mt7615_mcu_sta_bf_tlv(phy, sskb, msta, sta);
++		if (msta->txbf_valid) {
++			msta->txbf_bss_idx = mvif->mt76.idx;
++			msta->txbf_omac_idx = mvif->mt76.omac_idx;
++		}
++	} else if (sta) {
++		msta->txbf_valid = false;
++		msta->txbf_ibf = false;
++	}
+ 
+ 	wtbl_hdr = mt76_connac_mcu_alloc_wtbl_req(&dev->mt76, &msta->wcid,
+ 						  WTBL_RESET_AND_SET, NULL,
+@@ -887,6 +1521,8 @@ mt7615_mcu_wtbl_sta_add(struct mt7615_phy *phy, struct ieee80211_vif *vif,
+ 						    NULL, wtbl_hdr, true, true);
+ 		mt76_connac_mcu_wtbl_hdr_trans_tlv(wskb, vif, &msta->wcid,
+ 						   NULL, wtbl_hdr);
++		if (sta && msta->txbf_valid)
++			mt7615_mcu_wtbl_bf_tlv(wskb, wtbl_hdr, msta->txbf_ibf);
+ 	}
+ 
+ 	cmd = enable ? MCU_EXT_CMD(WTBL_UPDATE) : MCU_EXT_CMD(STA_REC_UPDATE);
+@@ -903,7 +1539,26 @@ mt7615_mcu_wtbl_sta_add(struct mt7615_phy *phy, struct ieee80211_vif *vif,
+ 	cmd = enable ? MCU_EXT_CMD(STA_REC_UPDATE) : MCU_EXT_CMD(WTBL_UPDATE);
+ 	skb = enable ? sskb : wskb;
+ 
+-	return mt76_mcu_skb_send_msg(&dev->mt76, skb, cmd, true);
++	err = mt76_mcu_skb_send_msg(&dev->mt76, skb, cmd, true);
++	if (err < 0 || !enable || !sta || !msta->txbf_valid)
++		return err;
++
++	/* vendor CmdTxBfTxApplyCtrl(): "Set WTBL IBF EBF" */
++	err = mt7615_mcu_txbf_apply(dev, msta->wcid.idx, !msta->txbf_ibf,
++				    msta->txbf_ibf);
++	if (err)
++		dev_warn(dev->mt76.dev, "txbf: apply failed: %d\n", err);
++
++	/* fw RA normally triggers sounding; mt76 runs RA on the host.
++	 * iBF needs no sounding at all.
++	 */
++	if (txbf_snd_ms && !msta->txbf_ibf)
++		err = mt7615_mcu_txbf_sounding(dev, MT_BF_SU_PERIODIC_SOUNDING,
++					       msta->wcid.idx, txbf_snd_ms);
++	if (err)
++		dev_warn(dev->mt76.dev, "txbf: sounding failed: %d\n", err);
++
++	return 0;
+ }
+ 
+ static int
+diff --git a/mt7615/mcu.h b/mt7615/mcu.h
+index 851b0e4..bc05c31 100644
+--- a/mt7615/mcu.h
++++ b/mt7615/mcu.h
+@@ -228,6 +228,16 @@ enum {
+ 	FW_STATE_N9_RDY = 2,
+ };
+ 
++/* vendor BF_ACTION_CATEGORY / BF_SOUNDING_MODE */
++enum {
++	MT_BF_SOUNDING_ON = 1,
++	MT_BF_DATA_PACKET_APPLY = 2,
++	MT_BF_HW_ENABLE_STATUS_UPDATE = 20,
++};
++
++#define MT_BF_SU_PERIODIC_SOUNDING	2
++#define MT_BF_PROCESSING	4
++
+ enum {
+ 	DBDC_TYPE_WMM,
+ 	DBDC_TYPE_MGMT,
+diff --git a/mt7615/mt7615.h b/mt7615/mt7615.h
+index fac05d1..cc9eb82 100644
+--- a/mt7615/mt7615.h
++++ b/mt7615/mt7615.h
+@@ -120,6 +120,35 @@ struct mt7663s_intr {
+ 	u32 rec_mb[2];
+ } __packed;
+ 
++/* MT7615 firmware STA_REC_BF, vendor CMD_STAREC_BF (shorter than connac) */
++struct mt7615_sta_rec_bf {
++	__le16 tag;
++	__le16 len;
++
++	__le16 pfmu;		/* 0xffff: firmware allocates PFMU */
++	bool su_mu;
++	u8 bf_cap;		/* 0: iBF, 1: eBF */
++	u8 sounding_phy;
++	u8 ndpa_rate;
++	u8 ndp_rate;
++	u8 rept_poll_rate;
++	u8 tx_mode;
++	u8 ncol;
++	u8 nrow;
++	u8 bw;
++	u8 mem_total;
++	u8 mem_20m;
++	u8 mem[8];
++	__le16 smart_ant;
++	u8 se_idx;
++	u8 auto_sounding;
++	u8 ibf_timeout;
++	u8 ibf_dbw;
++	u8 ibf_ncol;
++	u8 ibf_nrow;
++	u8 rsv[2];
++} __packed;
++
+ struct mt7615_sta {
+ 	struct mt76_wcid wcid; /* must be first */
+ 
+@@ -136,6 +165,28 @@ struct mt7615_sta {
+ 	u8 n_rates;
+ 
+ 	u8 rate_probe;
++
++	/* cached STA_REC_BF, replayed after firmware reset / channel switch.
++	 * Only append after the stock fields: mt7615e.ko (pci_mac.c) walks from
++	 * wcid via container_of() into this struct.
++	 */
++	struct mt7615_sta_rec_bf txbf_rec;
++	bool txbf_valid;
++	u8 txbf_bss_idx;
++	u8 txbf_omac_idx;
++	bool txbf_ibf;		/* this station uses iBF instead of eBF */
++
++	/* per-station eBF accounting + watchdog state (append only, see above).
++	 * mac80211 zeroes drv_priv, so these start at 0 for every association.
++	 */
++	u32 txbf_txs_all;
++	u32 txbf_txs_ebf;
++	u32 txbf_wd_all;	/* last counters the watchdog looked at */
++	u32 txbf_wd_ebf;
++	u8 txbf_wd_bad;		/* consecutive bad windows */
++	u8 txbf_wd_cool;	/* windows to skip after a rearm */
++	u8 txbf_wd_fix;		/* rearms since the last good window */
++	bool txbf_snd_req;	/* rate dropped: send a one-shot sounding */
+ };
+ 
+ struct mt7615_vif {
+@@ -283,6 +334,13 @@ struct mt7615_dev {
+ 
+ 	u32 muar_mask;
+ 
++	/* NOTE: dev->pm and dev->coredump are also accessed by mt7615e.ko,
++	 * which is built separately (stock) against this struct's original
++	 * layout. Never add fields here: that shifts pm/coredump and makes a
++	 * stock mt7615e.ko use the wrong spinlock/workqueue (kernel hang).
++	 * The txbf counters therefore live in mcu.c as module globals.
++	 */
++
+ 	struct mt76_connac_pm pm;
+ 	struct mt76_connac_coredump coredump;
+ };
+@@ -487,6 +545,17 @@ u32 mt7615_rf_rr(struct mt7615_dev *dev, u32 wf, u32 reg);
+ int mt7615_rf_wr(struct mt7615_dev *dev, u32 wf, u32 reg, u32 val);
+ int mt7615_mcu_set_dbdc(struct mt7615_dev *dev);
+ int mt7615_mcu_set_eeprom(struct mt7615_dev *dev);
++int mt7615_mcu_set_txbf(struct mt7615_dev *dev);
++int mt7615_mcu_txbf_restore(struct mt7615_dev *dev, struct mt7615_phy *phy);
++void mt7615_cap_txbf(struct mt7615_dev *dev);
++extern bool mt7615_txbf;
++extern bool mt7615_txbf_restore;
++
++/* kept out of struct mt7615_dev: see the note in that struct */
++extern u32 mt7615_txbf_stat[3];
++extern u32 mt7615_txbf_restores;
++extern u32 mt7615_txbf_wd_fixes;
++void mt7615_txbf_watchdog(struct mt7615_phy *phy);
+ int mt7615_mcu_get_temperature(struct mt7615_dev *dev);
+ int mt7615_mcu_set_tx_power(struct mt7615_phy *phy);
+ void mt7615_mcu_exit(struct mt7615_dev *dev);
+diff --git a/mt7615/pci_mac.c b/mt7615/pci_mac.c
+index 53cb1ee..0fbba0f 100644
+--- a/mt7615/pci_mac.c
++++ b/mt7615/pci_mac.c
+@@ -282,6 +282,11 @@ void mt7615_mac_reset_work(struct work_struct *work)
+ 	mt7615_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE);
+ 
+ 	mt7615_update_beacons(dev);
++	if (mt7615_txbf_restore) {
++		mt7615_mcu_txbf_restore(dev, &dev->phy);
++		if (phy2)
++			mt7615_mcu_txbf_restore(dev, phy2);
++	}
+ 
+ 	mt7615_mutex_release(dev);
+ 
