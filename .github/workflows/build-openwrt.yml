@@ -210,8 +210,13 @@ jobs:
           path: |
             build.log
             generated.config
-            openwrt/logs/
             openwrt/.config
+            openwrt/logs/
+            openwrt/tmp/.config-package.in
+            openwrt/tmp/.config-target.in
+            openwrt/tmp/.packageinfo
+            openwrt/tmp/.packageauxvars
+            openwrt/tmp/.packagedeps
           include-hidden-files: true
           retention-days: 7
           if-no-files-found: ignore
