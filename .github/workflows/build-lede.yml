@@ -1,0 +1,232 @@
+name: Build LEDE stock firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      lede_ref:
+        description: "LEDE branch, tag or commit to build (default: pinned c6e446b)"
+        required: true
+        default: "c6e446b1748d505114cf51b7d734ffcb81a0bc18"
+        type: string
+  push:
+    paths:
+      - ".github/workflows/build-lede.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lede-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ramips/mt7621 - D-Link DIR-2150 A1 (stock LEDE)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    env:
+      LEDE_REPO: coolsnowwolf/lede
+      LEDE_REF: ${{ inputs.lede_ref || 'c6e446b1748d505114cf51b7d734ffcb81a0bc18' }}
+      DEVICE_CONFIG: configs/dlink_dir-2150-a1.config
+
+    steps:
+      - name: Checkout build repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/local/share/powershell \
+            /usr/share/swift \
+            /var/lib/docker \
+            /var/lib/containerd
+          sudo apt-get clean
+          df -h
+
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc binutils bison build-essential bzip2 ca-certificates ccache \
+            clang cpio diffutils file flex g++ gawk gcc gcc-multilib \
+            g++-multilib gettext git help2man acl libbsd-dev libelf-dev \
+            liblzma-dev libncurses-dev libssl-dev make meson mtd-utils \
+            ninja-build patch pkg-config python3-dev python3-setuptools \
+            rsync swig tar time unzip util-linux wget xsltproc xxd \
+            zlib1g-dev zstd
+
+      - name: Clone LEDE (${{ env.LEDE_REF }})
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.LEDE_REPO }}
+          ref: ${{ env.LEDE_REF }}
+          path: openwrt
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Prepare LEDE source permissions
+        run: |
+          set -euo pipefail
+          # OpenWrt issue #9545 workaround: build with umask 0022 and sane
+          # permissions so the resulting image does not hang at boot.
+          umask 0022
+          chmod -R u+rwX,go+rX,go-w openwrt
+          echo "LEDE_COMMIT=$(git -C openwrt rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "Cloned LEDE at $(git -C openwrt rev-parse HEAD)"
+
+      - name: Cache LEDE downloads
+        uses: actions/cache@v4
+        with:
+          path: openwrt/dl
+          key: lede-dl-${{ github.run_id }}
+          restore-keys: |
+            lede-dl-
+
+      - name: Configure stock LEDE build
+        run: |
+          set -euo pipefail
+          umask 0022
+
+          cd openwrt
+          # Install feeds before creating .config. Otherwise "feeds update -a"
+          # runs refresh_config()/defconfig without feed packages installed and
+          # silently drops feed selections such as CONFIG_PACKAGE_luci=y.
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          cp "$GITHUB_WORKSPACE/$DEVICE_CONFIG" .config
+          make defconfig
+          chmod -R u+rwX,go+rX,go-w .
+
+          validate_config() {
+            local symbol="$1"
+            if ! grep -q "^${symbol}=y$" .config; then
+              echo "ERROR: expected ${symbol}=y in generated .config" >&2
+              echo "--- relevant .config entries ---" >&2
+              grep -E '^(# )?CONFIG_(TARGET_|PACKAGE_(kmod-mt76|kmod-mt7615|kmod-mt7603|luci|iw))' .config | sort >&2 || true
+              cp .config ../generated.config
+              exit 1
+            fi
+          }
+
+          validate_config CONFIG_TARGET_ramips_mt7621_DEVICE_dlink_dir-2150-a1
+          validate_config CONFIG_PACKAGE_kmod-mt7603
+          validate_config CONFIG_PACKAGE_kmod-mt7615-firmware
+          validate_config CONFIG_PACKAGE_kmod-mt7615e
+          validate_config CONFIG_PACKAGE_luci
+          validate_config CONFIG_PACKAGE_iw
+          echo "LEDE configuration validated."
+
+      - name: Download source packages
+        working-directory: openwrt
+        run: |
+          umask 0022
+          make download -j"$(nproc)"
+
+      - name: Build firmware
+        working-directory: openwrt
+        run: |
+          set -o pipefail
+          umask 0022
+          make -j"$(nproc)" 2>&1 | tee ../build.log
+
+      - name: Verify stock driver and firmware images
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+
+          KO="$(find build_dir -path '*/mt76-*/mt7615/mt7615-common.ko' -print -quit)"
+          if [ -z "$KO" ]; then
+            echo "ERROR: mt7615-common.ko was not found in build_dir" >&2
+            exit 1
+          fi
+
+          echo "Checking stock module: $KO"
+          STRINGS_FILE="$(mktemp)"
+          trap 'rm -f "$STRINGS_FILE"' EXIT
+          strings -a "$KO" > "$STRINGS_FILE"
+
+          for marker in txbf_snd_ms txbf_rearm_mode txbf_wd_pct txbf_ibf mt7615_txbf_restore; do
+            if grep -Fq -- "$marker" "$STRINGS_FILE"; then
+              echo "ERROR: unexpected eBF marker '$marker' found in stock $KO" >&2
+              exit 1
+            fi
+          done
+
+          MCU_C="$(find build_dir -path '*/mt76-*/mt7615/mcu.c' -print -quit)"
+          if [ -z "$MCU_C" ]; then
+            echo "ERROR: mt7615/mcu.c was not found in build_dir" >&2
+            exit 1
+          fi
+          if grep -Fq 'Experimental explicit VHT TX beamforming (MT7615)' "$MCU_C"; then
+            echo "ERROR: eBF patch marker found in $MCU_C" >&2
+            exit 1
+          fi
+          echo "Stock mt7615 driver confirmed (no eBF patch markers): $MCU_C"
+
+          IMAGES="$(find bin/targets/ramips/mt7621 -maxdepth 1 -type f \
+            -name '*dlink_dir-2150-a1*' | sort)"
+          if [ -z "$IMAGES" ]; then
+            echo "ERROR: No firmware images found for dlink_dir-2150-a1" >&2
+            exit 1
+          fi
+          echo "$IMAGES"
+
+      - name: Collect firmware artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          find openwrt/bin/targets/ramips/mt7621 -maxdepth 1 -type f \
+            -exec cp -a {} artifacts/ \;
+          cp openwrt/.config artifacts/config.full
+          if [ -f openwrt/config.buildinfo ]; then
+            cp openwrt/config.buildinfo artifacts/config.buildinfo
+          fi
+          (cd artifacts && find . -maxdepth 1 -type f ! -name sha256sums \
+            -printf '%f\0' | sort -z | xargs -0 sha256sum > sha256sums)
+          ls -lh artifacts
+
+      - name: Write workflow summary
+        run: |
+          {
+            echo "## Stock LEDE build complete"
+            echo ""
+            echo "- **Source:** \`$LEDE_REPO\`"
+            echo "- **LEDE branch/ref:** \`$LEDE_REF\`"
+            echo "- **LEDE commit:** \`$LEDE_COMMIT\`"
+            echo "- **Device:** D-Link DIR-2150 A1 (ramips/mt7621)"
+            echo "- **Driver:** stock LEDE mt7615 (no eBF patch)"
+            echo ""
+            echo "### Artifacts"
+            echo '```'
+            ls -lh artifacts
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lede-stock-dir-2150-a1-run-${{ github.run_number }}
+          path: artifacts/
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lede-build-logs-run-${{ github.run_number }}
+          path: |
+            build.log
+            generated.config
+            openwrt/logs/
+            openwrt/.config
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: ignore
