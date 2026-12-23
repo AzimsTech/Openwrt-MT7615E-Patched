@@ -155,7 +155,9 @@ jobs:
           echo "Checking patched module: $KO"
           STRINGS_FILE="$(mktemp)"
           trap 'rm -f "$STRINGS_FILE"' EXIT
-          strings "$KO" > "$STRINGS_FILE"
+          # Scan the whole ELF: MODULE_PARM_DESC strings live in .modinfo,
+          # which plain "strings" skips because it only scans loadable sections.
+          strings -a "$KO" > "$STRINGS_FILE"
 
           check_string() {
             local needle="$1"
