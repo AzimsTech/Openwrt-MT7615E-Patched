@@ -153,8 +153,24 @@ jobs:
           fi
 
           echo "Checking patched module: $KO"
-          strings "$KO" | grep -q 'txbf_snd_ms'
-          strings "$KO" | grep -q 'Experimental explicit VHT TX beamforming'
+          STRINGS_FILE="$(mktemp)"
+          trap 'rm -f "$STRINGS_FILE"' EXIT
+          strings "$KO" > "$STRINGS_FILE"
+
+          check_string() {
+            local needle="$1"
+            if ! grep -Fq -- "$needle" "$STRINGS_FILE"; then
+              echo "ERROR: '$needle' was not found in $KO" >&2
+              file "$KO" >&2 || true
+              exit 1
+            fi
+          }
+
+          # Write strings to a file first: piping into "grep -q" under
+          # "set -o pipefail" makes strings fail with SIGPIPE.
+          check_string 'txbf_snd_ms'
+          check_string 'Experimental explicit VHT TX beamforming'
+          grep -F -m 3 -- 'Experimental explicit VHT TX beamforming' "$STRINGS_FILE" || true
           echo "MT7615 eBF patch is present in mt7615-common.ko."
 
           IMAGES="$(find bin/targets/ramips/mt7621 -maxdepth 1 -type f \
