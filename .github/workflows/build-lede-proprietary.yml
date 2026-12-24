@@ -12,6 +12,7 @@ on:
     paths:
       - ".github/workflows/build-lede-proprietary.yml"
       - "configs/dlink_dir-2150-a1-lede-proprietary.config"
+      - "lede-patches/**"
 
 permissions:
   contents: read
@@ -80,6 +81,24 @@ jobs:
           chmod -R u+rwX,go+rX,go-w openwrt
           echo "LEDE_COMMIT=$(git -C openwrt rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "Cloned LEDE at $(git -C openwrt rev-parse HEAD)"
+
+      - name: Apply LEDE compatibility patches
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          patches=("$GITHUB_WORKSPACE"/lede-patches/*.patch)
+          if [ "${#patches[@]}" -eq 0 ]; then
+            echo "No compatibility patches to apply."
+            exit 0
+          fi
+          for patch in "${patches[@]}"; do
+            echo "Checking $patch"
+            git -C openwrt apply --check "$patch"
+          done
+          for patch in "${patches[@]}"; do
+            echo "Applying $patch"
+            git -C openwrt apply "$patch"
+          done
 
       - name: Cache LEDE downloads
         uses: actions/cache@v4

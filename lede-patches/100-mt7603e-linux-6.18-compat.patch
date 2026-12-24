@@ -1,0 +1,223 @@
+diff --git a/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/ap/ap_mlme.c b/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/ap/ap_mlme.c
+index a09f658e..c790fac8 100644
+--- a/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/ap/ap_mlme.c
++++ b/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/ap/ap_mlme.c
+@@ -26,7 +26,7 @@
+  */
+ 
+ #include "rt_config.h"
+-#include <stdarg.h>
++#include <linux/stdarg.h>
+ 
+ #ifdef BTCOEX_CONCURRENT
+ extern void MT7662ReceCoexFromOtherCHip(
+diff --git a/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/common/mlme.c b/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/common/mlme.c
+index dc61bde6..b60b340c 100644
+--- a/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/common/mlme.c
++++ b/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/common/mlme.c
+@@ -26,7 +26,7 @@
+ */
+ 
+ #include "rt_config.h"
+-#include <stdarg.h>
++#include <linux/stdarg.h>
+ #ifdef DOT11R_FT_SUPPORT
+ #include "ft.h"
+ #endif /* DOT11R_FT_SUPPORT */
+diff --git a/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/include/os/rt_drv.h b/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/include/os/rt_drv.h
+index 4cb83336..6b563f73 100644
+--- a/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/include/os/rt_drv.h
++++ b/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/include/os/rt_drv.h
+@@ -450,10 +450,10 @@ void linux_pci_unmap_single(void *handle, ra_dma_addr_t dma_addr, size_t size, i
+ 	linux_pci_unmap_single(((POS_COOKIE)(_pAd->OS_Cookie))->pci_dev, _ptr, _size, _dir)
+ 
+ #define PCI_ALLOC_CONSISTENT(_pci_dev, _size, _ptr)							\
+-	pci_alloc_consistent(_pci_dev, _size, _ptr)
++	dma_alloc_coherent(&((struct pci_dev *)(_pci_dev))->dev, _size, _ptr, GFP_ATOMIC)
+ 
+ #define PCI_FREE_CONSISTENT(_pci_dev, _size, _virtual_addr, _physical_addr)	\
+-	pci_free_consistent(_pci_dev, _size, _virtual_addr, _physical_addr)
++	dma_free_coherent(&((struct pci_dev *)(_pci_dev))->dev, _size, _virtual_addr, _physical_addr)
+ /*#endif RTMP_MAC_PCI*/
+ 
+ #define DEV_ALLOC_SKB(_pAd, _Pkt, _length)									\
+diff --git a/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/include/os/rt_linux.h b/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/include/os/rt_linux.h
+index 59af7ade..0e2f26ba 100644
+--- a/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/include/os/rt_linux.h
++++ b/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/include/os/rt_linux.h
+@@ -22,6 +22,12 @@
+ #include <linux/init.h>
+ #include <linux/string.h>
+ #include <linux/timer.h>
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0) && !defined(from_timer)
++#define from_timer(var, callback_timer, timer_fieldname) \
++	timer_container_of(var, callback_timer, timer_fieldname)
++#endif
++
+ #include <linux/errno.h>
+ #include <linux/slab.h>
+ #include <linux/interrupt.h>
+@@ -64,7 +70,7 @@
+ #include <linux/unistd.h>
+ #include <asm/uaccess.h>
+ #include <asm/types.h>
+-#include <asm/unaligned.h>	/* for get_unaligned() */
++#include <linux/unaligned.h>	/* for get_unaligned() */
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,27)
+ #include <linux/pid.h>
+@@ -336,7 +342,6 @@ typedef struct _OS_FS_INFO_
+ {
+ 	int				fsuid;
+ 	int				fsgid;
+-	mm_segment_t	fs;
+ } OS_FS_INFO;
+ 
+ #define IS_FILE_OPEN_ERR(_fd) 	((_fd == NULL) || IS_ERR((_fd)))
+@@ -890,10 +895,10 @@ void linux_pci_unmap_single(void *handle, ra_dma_addr_t dma_addr, size_t size, i
+ 	linux_pci_unmap_single(((POS_COOKIE)(_pAd->OS_Cookie))->pci_dev, _ptr, _size, _dir)
+ 
+ #define PCI_ALLOC_CONSISTENT(_pci_dev, _size, _ptr) \
+-	pci_alloc_consistent(_pci_dev, _size, _ptr)
++	dma_alloc_coherent(&((struct pci_dev *)(_pci_dev))->dev, _size, _ptr, GFP_ATOMIC)
+ 
+ #define PCI_FREE_CONSISTENT(_pci_dev, _size, _virtual_addr, _physical_addr) \
+-	pci_free_consistent(_pci_dev, _size, _virtual_addr, _physical_addr)
++	dma_free_coherent(&((struct pci_dev *)(_pci_dev))->dev, _size, _virtual_addr, _physical_addr)
+ 
+ #ifdef VENDOR_FEATURE2_SUPPORT
+ #define DEV_ALLOC_SKB(_pAd, _Pkt, _length)	\
+diff --git a/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/os/linux/rt_linux.c b/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/os/linux/rt_linux.c
+index 5eec53ce..bd7c55a1 100644
+--- a/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/os/linux/rt_linux.c
++++ b/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/os/linux/rt_linux.c
+@@ -191,9 +191,13 @@ static inline VOID __RTMP_OS_Del_Timer(
+ 	IN OS_NDIS_MINIPORT_TIMER * pTimer,
+ 	OUT BOOLEAN *pCancelled)
+ {
+-	if (timer_pending(pTimer))
++	if (timer_pending(pTimer)) {
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0))
++		*pCancelled = timer_delete_sync(pTimer);
++#else
+ 		*pCancelled = del_timer_sync(pTimer);
+-	else
++#endif
++	} else
+ 		*pCancelled = TRUE;
+ }
+ 
+@@ -1930,7 +1934,6 @@ VOID RtmpDrvAllMacPrint(
+ {
+ 	struct file *file_w;
+ 	RTMP_STRING *fileName = "MacDump.txt";
+-	mm_segment_t orig_fs;
+ 	RTMP_STRING *msg;
+ 	UINT32 macAddr = 0, macValue = 0;
+ 
+@@ -1984,7 +1987,6 @@ VOID RtmpDrvAllE2PPrint(
+ {
+ 	struct file *file_w;
+ 	RTMP_STRING *fileName = "EEPROMDump.txt";
+-	mm_segment_t orig_fs;
+ 	RTMP_STRING *msg;
+ 	USHORT eepAddr = 0;
+ 	USHORT eepValue;
+@@ -2039,7 +2041,6 @@ VOID RtmpDrvAllRFPrint(
+ {
+ 	struct file *file_w;
+ 	RTMP_STRING *fileName = "RFDump.txt";
+-	mm_segment_t orig_fs;
+ 
+ #if 0
+ 	orig_fs = get_fs();
+diff --git a/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/os/linux/rt_rbus_pci_util.c b/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/os/linux/rt_rbus_pci_util.c
+index 57b08a5b..22793349 100644
+--- a/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/os/linux/rt_rbus_pci_util.c
++++ b/package/lean/mt/drivers/mt7603e/src/mt7603_wifi/os/linux/rt_rbus_pci_util.c
+@@ -34,7 +34,7 @@ void RtmpAllocDescBuf(
+ {
+ 	dma_addr_t DmaAddr = (dma_addr_t)(*phy_addr);
+ 
+-	*VirtualAddress = (PVOID)pci_alloc_consistent(pPciDev,sizeof(char)*Length, &DmaAddr);
++	*VirtualAddress = (PVOID)dma_alloc_coherent(&pPciDev->dev, sizeof(char)*Length, &DmaAddr, GFP_ATOMIC);
+ 	*phy_addr = (NDIS_PHYSICAL_ADDRESS)DmaAddr;
+ }
+ 
+@@ -48,7 +48,7 @@ void RtmpFreeDescBuf(
+ {
+ 	dma_addr_t DmaAddr = (dma_addr_t)(phy_addr);
+ 
+-	pci_free_consistent(pPciDev, Length, VirtualAddress, DmaAddr);
++	dma_free_coherent(&pPciDev->dev, Length, VirtualAddress, DmaAddr);
+ }
+ 
+ 
+@@ -63,7 +63,7 @@ void RTMP_AllocateFirstTxBuffer(
+ {
+ 	dma_addr_t DmaAddr = (dma_addr_t)(*phy_addr);
+ 
+-	*VirtualAddress = (PVOID)pci_alloc_consistent(pPciDev,sizeof(char)*Length, &DmaAddr);
++	*VirtualAddress = (PVOID)dma_alloc_coherent(&pPciDev->dev, sizeof(char)*Length, &DmaAddr, GFP_ATOMIC);
+ 	*phy_addr = (NDIS_PHYSICAL_ADDRESS)DmaAddr;
+ }
+ 
+@@ -76,7 +76,7 @@ void RTMP_FreeFirstTxBuffer(
+ 	IN NDIS_PHYSICAL_ADDRESS phy_addr)
+ {
+ 	dma_addr_t DmaAddr = (dma_addr_t)(phy_addr);
+-	pci_free_consistent(pPciDev, Length, VirtualAddress, DmaAddr);
++	dma_free_coherent(&pPciDev->dev, Length, VirtualAddress, DmaAddr);
+ }
+ 
+ 
+@@ -139,10 +139,10 @@ PNDIS_PACKET RTMP_AllocateRxPacketBuffer(
+ ra_dma_addr_t linux_pci_map_single(void *pPciDev, void *ptr, size_t size, int sd_idx, int direction)
+ {
+ 	if (direction == RTMP_PCI_DMA_TODEVICE)
+-		direction = PCI_DMA_TODEVICE;
++		direction = DMA_TO_DEVICE;
+ 
+ 	if (direction == RTMP_PCI_DMA_FROMDEVICE)
+-		direction = PCI_DMA_FROMDEVICE;
++		direction = DMA_FROM_DEVICE;
+ 
+ 	/* 
+ 		------ Porting Information ------
+@@ -164,7 +164,7 @@ ra_dma_addr_t linux_pci_map_single(void *pPciDev, void *ptr, size_t size, int sd
+ /*	pObj = (POS_COOKIE)pAd->OS_Cookie; */
+ 	
+ 	{
+-		return (ra_dma_addr_t)pci_map_single(pPciDev, ptr, size, direction);
++		return (ra_dma_addr_t)dma_map_single(&((struct pci_dev *)pPciDev)->dev, ptr, size, direction);
+ 	}
+ 
+ }
+@@ -175,13 +175,13 @@ void linux_pci_unmap_single(void *pPciDev, ra_dma_addr_t radma_addr, size_t size
+ 
+ 
+ 	if (direction == RTMP_PCI_DMA_TODEVICE)
+-		direction = PCI_DMA_TODEVICE;
++		direction = DMA_TO_DEVICE;
+ 
+ 	if (direction == RTMP_PCI_DMA_FROMDEVICE)
+-		direction = PCI_DMA_FROMDEVICE;
++		direction = DMA_FROM_DEVICE;
+ 	
+ 	if (size > 0)
+-		pci_unmap_single(pPciDev, DmaAddr, size, direction);
++		dma_unmap_single(&((struct pci_dev *)pPciDev)->dev, DmaAddr, size, direction);
+ 	
+ }
+ 
+diff --git a/package/lean/mt/drivers/mt7603e/src/mt7603_wifi_ap/Makefile b/package/lean/mt/drivers/mt7603e/src/mt7603_wifi_ap/Makefile
+index 09e8fa11..ed79e6ff 100644
+--- a/package/lean/mt/drivers/mt7603e/src/mt7603_wifi_ap/Makefile
++++ b/package/lean/mt/drivers/mt7603e/src/mt7603_wifi_ap/Makefile
+@@ -1014,3 +1014,5 @@ endif
+ 
+ MODULE_FLAGS=$(EXTRA_CFLAGS)
+ export MODULE_FLAGS
++
++ccflags-y += $(EXTRA_CFLAGS) $(WFLAGS)
